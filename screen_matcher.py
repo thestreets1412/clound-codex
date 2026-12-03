@@ -1,43 +1,89 @@
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from time import monotonic, sleep
-import sys
 
 import cv2
 import mss
 import numpy as np
 
-# Each entry is (label, filename, threshold, BGR preview color).
-TEMPLATES = (
-    ("A", "template_a.png", 0.85, (0, 255, 0)),
-    ("B", "template_b.png", 0.85, (0, 200, 255)),
-)
-MONITOR_INDEX = 1
-ROI = None  # (x, y, width, height) relative to the selected monitor
-WORKERS = 2  # 1 = serial, 2 = parallel
-FPS_CAP = 10
+
+@dataclass(frozen=True)
+class TemplateSpec:
+    label: str
+    filename: str
+    threshold: float
+    color: tuple[int, int, int]  # BGR
 
 
-def capture_region(monitor, roi):
-    width, height = monitor["width"], monitor["height"]
-    if roi is None:
-        roi = (0, 0, width, height)
-    if not isinstance(roi, (tuple, list)) or len(roi) != 4 or any(type(n) is not int for n in roi):
-        raise ValueError("ROI must contain four integers: (x, y, width, height)")
-    x, y, w, h = roi
-    if min(x, y) < 0 or min(w, h) < 1 or x + w > width or y + h > height:
-        raise ValueError(f"ROI {roi} is outside the {width}x{height} monitor or empty")
-    return dict(left=monitor["left"] + x, top=monitor["top"] + y, width=w, height=h)
+@dataclass(frozen=True)
+class MatcherConfig:
+    templates: tuple[TemplateSpec, ...]
+    monitor_index: int = 1
+    roi: tuple[int, int, int, int] | None = None  # monitor-relative x, y, w, h
+    workers: int = 2  # 1 = serial, 2 = parallel
+    fps_cap: float = 10
 
 
-def load_templates(region):
-    templates = []
-    for label, filename, threshold, color in TEMPLATES:
-        path = Path(__file__).resolve().parent / filename
-        if not -1 <= threshold <= 1:
-            raise ValueError(f"{label}: threshold must be between -1 and 1")
+CONFIG = MatcherConfig(templates=(
+    TemplateSpec("A", "template_a.png", 0.85, (0, 255, 0)),
+    TemplateSpec("B", "template_b.png", 0.85, (0, 200, 255)),
+))
+
+
+class ScreenCapture:
+    def __init__(self, screen, config):
+        self.screen = screen
+        monitors = screen.monitors
+        index = config.monitor_index
+        if type(index) is not int or not 1 <= index < len(monitors):
+            raise ValueError(f"Monitor index must be between 1 and {len(monitors) - 1}")
+        monitor = monitors[index]
+        width, height = monitor["width"], monitor["height"]
+        roi = (0, 0, width, height) if config.roi is None else config.roi
+        if not isinstance(roi, (tuple, list)) or len(roi) != 4 or any(type(n) is not int for n in roi):
+            raise ValueError("ROI must contain four integers: (x, y, width, height)")
+        x, y, w, h = roi
+        if min(x, y) < 0 or min(w, h) < 1 or x + w > width or y + h > height:
+            raise ValueError(f"ROI {roi} is empty or outside the {width}x{height} monitor")
+        self.region = dict(left=monitor["left"] + x, top=monitor["top"] + y, width=w, height=h)
+
+    def grab(self):
+        frame = np.asarray(self.screen.grab(self.region))
+        return frame, cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+
+
+@dataclass(frozen=True)
+class MatchResult:
+    spec: TemplateSpec
+    score: float
+    location: tuple[int, int]
+    desktop: tuple[int, int]
+    size: tuple[int, int]
+
+    def draw(self, preview, row):
+        text = f"{self.spec.label} {self.score:.3f}/{self.spec.threshold:.2f}"
+        if self.score >= self.spec.threshold:
+            x, y = self.location
+            w, h = self.size
+            cv2.rectangle(preview, (x, y), (x + w - 1, y + h - 1), self.spec.color, 1)
+            text += f" desktop {self.desktop}"
+        else:
+            text += " missed"
+        cv2.putText(preview, text, (4, 18 + 20 * row), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5, self.spec.color, 1, cv2.LINE_AA)
+
+
+class TemplateMatcher:
+    def __init__(self, spec, region):
+        self.spec = spec
+        self.origin = region["left"], region["top"]
+        if not -1 <= spec.threshold <= 1:
+            raise ValueError(f"{spec.label}: threshold must be between -1 and 1")
+        path = Path(__file__).resolve().parent / spec.filename
         if not path.is_file():
             raise ValueError(f"Missing template: {path}")
         data = np.fromfile(path, np.uint8)
@@ -47,57 +93,41 @@ def load_templates(region):
         h, w = image.shape
         if w > region["width"] or h > region["height"]:
             raise ValueError(f"Template exceeds capture region: {path}")
-        templates.append((label, threshold, color, image))
-    return templates
+        self.image = image
+        self.size = w, h
+
+    def match(self, gray):
+        scores = cv2.matchTemplate(gray, self.image, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (x, y) = cv2.minMaxLoc(scores)
+        desktop = self.origin[0] + x, self.origin[1] + y
+        return MatchResult(self.spec, score, (x, y), desktop, self.size)
 
 
-def best_match(gray, template):
-    scores = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
-    _, score, _, location = cv2.minMaxLoc(scores)
-    return score, location
-
-
-def main():
-    if WORKERS not in (1, 2) or not isfinite(FPS_CAP) or FPS_CAP <= 0:
-        raise ValueError("Set WORKERS to 1 or 2 and FPS_CAP to a positive finite number")
+def main(config=CONFIG):
+    if config.workers not in (1, 2) or not isfinite(config.fps_cap) or config.fps_cap <= 0:
+        raise ValueError("Set workers to 1 or 2 and fps_cap to a positive finite number")
     cv2.setNumThreads(1)
     with mss.mss() as screen:
-        monitors = screen.monitors
-        if type(MONITOR_INDEX) is not int or not 1 <= MONITOR_INDEX < len(monitors):
-            raise ValueError(f"MONITOR_INDEX must be between 1 and {len(monitors) - 1}")
-        region = capture_region(monitors[MONITOR_INDEX], ROI)
-        templates = load_templates(region)
-        pool_context = ThreadPoolExecutor(max_workers=2) if WORKERS == 2 else nullcontext()
-        with pool_context as pool:
+        capture = ScreenCapture(screen, config)
+        matchers = [TemplateMatcher(spec, capture.region) for spec in config.templates]
+        executor = ThreadPoolExecutor(max_workers=2) if config.workers == 2 else nullcontext()
+        with executor as pool:
             try:
                 while True:
                     start = monotonic()
-                    frame = np.asarray(screen.grab(region))
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+                    frame, gray = capture.grab()
                     if pool is None:
-                        results = [best_match(gray, image) for _, _, _, image in templates]
+                        results = [matcher.match(gray) for matcher in matchers]
                     else:
-                        jobs = [pool.submit(best_match, gray, image) for _, _, _, image in templates]
+                        jobs = [pool.submit(matcher.match, gray) for matcher in matchers]
                         results = [job.result() for job in jobs]
-
                     preview = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
-                    for row, (template, result) in enumerate(zip(templates, results)):
-                        label, threshold, color, image = template
-                        score, (x, y) = result
-                        text = f"{label} {score:.3f}/{threshold:.2f}"
-                        if score >= threshold:
-                            h, w = image.shape
-                            desktop = (region["left"] + x, region["top"] + y)
-                            text += f" desktop {desktop}"
-                            cv2.rectangle(preview, (x, y), (x+w-1, y+h-1), color, 1)
-                        else:
-                            text += " missed"
-                        cv2.putText(preview, text, (4, 18 + 20*row),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+                    for row, result in enumerate(results):
+                        result.draw(preview, row)
                     cv2.imshow("Screen matcher - Q to quit", preview)
                     if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q")):
                         break
-                    sleep(max(0, start + 1 / FPS_CAP - monotonic()))
+                    sleep(max(0, start + 1 / config.fps_cap - monotonic()))
             finally:
                 cv2.destroyAllWindows()
 
@@ -105,5 +135,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, cv2.error, mss.exception.ScreenShotError) as exc:
+    except (ValueError, TypeError, OSError, cv2.error, mss.exception.ScreenShotError) as exc:
         sys.exit(f"Screen matcher: {exc}")

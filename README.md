@@ -1,19 +1,29 @@
 # clound-codex
 
-Windows system tray scaffold for screen template matching (Python 3.13).
+Windows system tray screen monitor for Python 3.13.
 
-Install once in PowerShell:
+## Install and run
 
 ```powershell
 py -3.13 -m pip install mss numpy opencv-python pystray Pillow
 ```
 
-Double-click `screen_matcher.pyw`. If Windows has associated `.pyw` with a different Python, run `pyw -3.13 .\screen_matcher.pyw` from the project folder. Look for **Screen Matcher** under the hidden tray icons if it is not immediately visible. Right-click it and choose **Exit** to close it.
+1. Put `template_a.png` and `template_b.png` beside `screen_matcher.py`.
+2. Double-click `screen_matcher.pyw` (or run `pyw -3.13 .\screen_matcher.pyw`). The tray icon may be under the hidden icons. The app does not capture the screen when it opens.
+3. Right-click **Screen Matcher** and choose **Start monitoring**. Choose **Exit** to stop and close it.
 
-## Add your monitoring logic
+## Monitoring cycle
 
-- The launcher opens only the tray. It does not start a worker, load templates, or capture the screen.
-- `ScreenCapture.grab()` returns one grayscale frame from the selected monitor or ROI. Capture is never called during tray startup.
-- When you are ready to enable monitoring, put `template_a.png` and `template_b.png` beside the scripts and explicitly call `monitor.start()` on the existing `monitor` instance in the launcher. The worker checks A first and checks B only if A passes on the same frame. The default cap is 10 FPS.
-- Put your algorithm in `ScreenMonitor.on_b_detected(result_a, result_b)`. It runs on the worker once per frame in which both match. `result_b.desktop` is the top-left desktop coordinate of B. Keep the hook short or make it stop-aware so **Exit** can finish promptly.
-- The default code does not save or upload screenshots.
+The worker starts by looking only for A. After A matches, it remembers that result and looks only for B in later frames, even when A disappears. When B matches, it saves the full selected monitor from that frame, clears both results, and returns to waiting for A. An optional ROI only limits template matching, not the saved image.
+
+Images are stored beside the program in `save_ng/YYYY/MM/DD/hhmmss.png` (local Windows time). If a filename already exists, the existing PNG is kept and the new image waits for the next available timestamp. The app does not upload images, and `save_ng/` is ignored by Git.
+
+Edit `CONFIG` to change the monitor, ROI, thresholds, or FPS limit. Put custom logic in `ScreenMonitor.on_b_detected(result_a, result_b)`: it runs after a screenshot is successfully saved. Keep it short or cancellation-aware so Exit can finish promptly.
+
+## Tests
+
+```powershell
+py -3.13 -m unittest discover -v
+```
+
+Automated tests use synthetic images and a fake tray/capture backend. Run a manual smoke test on Windows before using it in production.

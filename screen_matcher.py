@@ -1,10 +1,9 @@
-import sys
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+import logging
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-from time import monotonic, sleep
+from threading import Event, Lock, Thread, current_thread
+from time import monotonic
 
 import cv2
 import mss
@@ -16,7 +15,6 @@ class TemplateSpec:
     label: str
     filename: str
     threshold: float
-    color: tuple[int, int, int]  # BGR
 
 
 @dataclass(frozen=True)
@@ -24,13 +22,12 @@ class MatcherConfig:
     templates: tuple[TemplateSpec, ...]
     monitor_index: int = 1
     roi: tuple[int, int, int, int] | None = None  # monitor-relative x, y, w, h
-    workers: int = 2  # 1 = serial, 2 = parallel
     fps_cap: float = 10
 
 
 CONFIG = MatcherConfig(templates=(
-    TemplateSpec("A", "template_a.png", 0.85, (0, 255, 0)),
-    TemplateSpec("B", "template_b.png", 0.85, (0, 200, 255)),
+    TemplateSpec("A", "template_a.png", 0.85),
+    TemplateSpec("B", "template_b.png", 0.85),
 ))
 
 
@@ -53,7 +50,7 @@ class ScreenCapture:
 
     def grab(self):
         frame = np.asarray(self.screen.grab(self.region))
-        return frame, cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+        return cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
 
 
 @dataclass(frozen=True)
@@ -63,18 +60,6 @@ class MatchResult:
     location: tuple[int, int]
     desktop: tuple[int, int]
     size: tuple[int, int]
-
-    def draw(self, preview, row):
-        text = f"{self.spec.label} {self.score:.3f}/{self.spec.threshold:.2f}"
-        if self.score >= self.spec.threshold:
-            x, y = self.location
-            w, h = self.size
-            cv2.rectangle(preview, (x, y), (x + w - 1, y + h - 1), self.spec.color, 1)
-            text += f" desktop {self.desktop}"
-        else:
-            text += " missed"
-        cv2.putText(preview, text, (4, 18 + 20 * row), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5, self.spec.color, 1, cv2.LINE_AA)
 
 
 class TemplateMatcher:
@@ -103,37 +88,54 @@ class TemplateMatcher:
         return MatchResult(self.spec, score, (x, y), desktop, self.size)
 
 
-def main(config=CONFIG):
-    if config.workers not in (1, 2) or not isfinite(config.fps_cap) or config.fps_cap <= 0:
-        raise ValueError("Set workers to 1 or 2 and fps_cap to a positive finite number")
-    cv2.setNumThreads(1)
-    with mss.mss() as screen:
-        capture = ScreenCapture(screen, config)
-        matchers = [TemplateMatcher(spec, capture.region) for spec in config.templates]
-        executor = ThreadPoolExecutor(max_workers=2) if config.workers == 2 else nullcontext()
-        with executor as pool:
-            try:
-                while True:
+class ScreenMonitor:
+    def __init__(self, config=CONFIG):
+        self.config = config
+        self._stop = Event()
+        self._lock = Lock()
+        self._thread = None
+        self.last_error = None
+
+    def start(self):
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            if not isfinite(self.config.fps_cap) or self.config.fps_cap <= 0:
+                raise ValueError("fps_cap must be positive and finite")
+            if len(self.config.templates) != 2:
+                raise ValueError("Configure two templates in A, B order")
+            self._stop.clear()
+            self.last_error = None
+            self._thread = Thread(target=self._run, name="ScreenMonitor")
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            self._stop.set()
+            thread = self._thread
+        if thread and thread is not current_thread():
+            thread.join()
+
+    def _run(self):
+        try:
+            cv2.setNumThreads(1)
+            with mss.mss() as screen:
+                capture = ScreenCapture(screen, self.config)
+                a, b = [TemplateMatcher(spec, capture.region) for spec in self.config.templates]
+                while not self._stop.is_set():
                     start = monotonic()
-                    frame, gray = capture.grab()
-                    if pool is None:
-                        results = [matcher.match(gray) for matcher in matchers]
-                    else:
-                        jobs = [pool.submit(matcher.match, gray) for matcher in matchers]
-                        results = [job.result() for job in jobs]
-                    preview = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
-                    for row, result in enumerate(results):
-                        result.draw(preview, row)
-                    cv2.imshow("Screen matcher - Q to quit", preview)
-                    if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q")):
-                        break
-                    sleep(max(0, start + 1 / config.fps_cap - monotonic()))
-            finally:
-                cv2.destroyAllWindows()
+                    gray = capture.grab()
+                    result_a = a.match(gray)
+                    if result_a.score >= a.spec.threshold:
+                        result_b = b.match(gray)
+                        if result_b.score >= b.spec.threshold and not self._stop.is_set():
+                            self.on_b_detected(result_a, result_b)
+                    delay = start + 1 / self.config.fps_cap - monotonic()
+                    self._stop.wait(max(0, delay))
+        except Exception as exc:
+            self.last_error = str(exc)
+            logging.getLogger(__name__).exception("Screen monitor stopped")
 
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, TypeError, OSError, cv2.error, mss.exception.ScreenShotError) as exc:
-        sys.exit(f"Screen matcher: {exc}")
+    def on_b_detected(self, result_a, result_b):
+        # TODO: Add your algorithm here. Both desktop positions are top-left pixels.
+        logging.getLogger(__name__).debug("A at %s, B at %s", result_a.desktop, result_b.desktop)

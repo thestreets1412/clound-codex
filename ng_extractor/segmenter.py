@@ -15,7 +15,7 @@ class TableSegmenter:
                 raise SegmentationError("ROI contains partial rows")
             edges = list(range(0, h+1, config.row_height))
         else:
-            stable = table[:, :config.result_column[0]]
+            stable = table[:, :config.measurement_columns[0][0]]
             if stable.shape[1] < 12:
                 raise SegmentationError("Non-result ROI too narrow")
             gray = cv2.cvtColor(stable, cv2.COLOR_BGR2GRAY)

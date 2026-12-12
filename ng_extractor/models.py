@@ -32,6 +32,9 @@ class ExtractionResult:
     row_count: int
     warnings: tuple[str, ...] = ()
 
+    ng_round: int | None = None  # 1-based; None if absent or ambiguous
+    detected_rounds: tuple[int, ...] = ()
+
     def to_dict(self) -> dict:
         data = asdict(self)
         data["ng_rows"] = [dict(asdict(r), verification=r.verification) for r in self.ng_rows]

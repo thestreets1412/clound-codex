@@ -1,5 +1,11 @@
 # NG Result Extractor
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**clound-codex** is a collection of free, open-source Python tools, utilities, and reusable components for developers. Each project is maintained in its own branch so it can be explored and used independently.
+
+The tools are free to use, study, modify, and distribute for personal and commercial purposes under the MIT License.
+
 Standalone CPU/offline Python 3.13 library: extract NG parameter names and values from BGR/BGRA inspection screenshots. No GUI, screen capture, threads, external service, or dependency on any other branch.
 
 ## v0.2.0: sequential measurement rounds
@@ -41,3 +47,9 @@ python -m examples.example_usage --round 2
 ```
 
 Unit tests use synthetic grids and mock OCR. Example uses actual Tesseract. See ARCHITECTURE.md for extension points.
+
+## License
+
+This project's source code is released under the [MIT License](LICENSE). You may use, modify, and redistribute it, including commercially, provided that the copyright and license notices are retained. The software is provided as-is, without warranty.
+
+Third-party dependencies remain subject to their respective licenses.

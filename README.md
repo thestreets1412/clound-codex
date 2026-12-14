@@ -1,5 +1,11 @@
 # clound-codex
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**clound-codex** is a collection of free, open-source Python tools, utilities, and reusable components for developers. Each project is maintained in its own branch so it can be explored and used independently.
+
+The tools are free to use, study, modify, and distribute for personal and commercial purposes under the MIT License.
+
 Windows system tray screen monitor for Python 3.13.
 
 ## Install and run
@@ -27,3 +33,9 @@ py -3.13 -m unittest discover -v
 ```
 
 Automated tests use synthetic images and a fake tray/capture backend. Run a manual smoke test on Windows before using it in production.
+
+## License
+
+This project's source code is released under the [MIT License](LICENSE). You may use, modify, and redistribute it, including commercially, provided that the copyright and license notices are retained. The software is provided as-is, without warranty.
+
+Third-party dependencies remain subject to their respective licenses.
